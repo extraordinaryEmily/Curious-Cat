@@ -9,7 +9,7 @@
 
 .host-setup-box {
   width: clamp(300px, 40vw, 600px);
-  height: clamp(400px, 50vh, 700px);
+  height: clamp(400px, 50dvh, 700px);
   background-color: #B96759;
   border-radius: 2rem;
   padding: clamp(1.5rem, 4vw, 3rem);
@@ -199,7 +199,7 @@ input[type="range"]::-webkit-slider-thumb {
 @media (max-width: 768px) {
   .host-setup-box {
     width: 95vw;
-    height: 80vh;
+    height: 80dvh;
     padding: 1.5rem;
   }
 
@@ -230,7 +230,7 @@ input[type="range"]::-webkit-slider-thumb {
 @media (min-width: 1440px) {
   .host-setup-box {
     width: 40vw;
-    height: 50vh;
+    height: 50dvh;
   }
 }
 
@@ -326,7 +326,7 @@ input[type="range"]::-moz-range-track {
 @media (min-width: 1440px) {
   .host-setup-box {
     width: 40vw;
-    height: 50vh;
+    height: 50dvh;
   }
 }
 
@@ -419,7 +419,14 @@ input[type="range"]::-moz-range-track {
   overflow: hidden;
 }
 
-.guessing-phase-question-text {
+/* This used to be ONE rule that declared both `display: flex` (for centering) and, further
+   down the same rule, `display: -webkit-box` (for the line-clamp truncation) -- only the
+   LAST `display` in a rule wins, so which centering actually applied was inconsistent
+   between browsers/engines, and was the most likely cause of the guessing-phase question
+   text being visibly off-center/oddly clipped specifically on Safari. Split into a flex
+   wrapper that does the centering, and an inner element that only handles the line-clamp,
+   so the two behaviors don't fight over the same `display` property. */
+.guessing-phase-question-wrap {
   width: 100%;
   flex: 1;
   display: flex;
@@ -427,6 +434,9 @@ input[type="range"]::-moz-range-track {
   justify-content: center;
   min-height: 0;
   overflow: hidden;
+}
+
+.guessing-phase-question-text {
   text-align: center;
   font-size: clamp(1.75rem, 4vw, 3rem);
   font-family: 'MADE Gentle', sans-serif;

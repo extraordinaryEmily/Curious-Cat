@@ -332,6 +332,10 @@ function Host() {
     if (currentPhase !== 'voting') return null;
 
     const formatQuestion = (text) => {
+      // Guard against text ever arriving undefined/null (e.g. a malformed payload during
+      // a reconnect race) -- previously this called .trim() directly and would throw,
+      // which unmounts the whole page (see ErrorBoundary) instead of just showing "?".
+      if (typeof text !== 'string' || !text.trim()) return '?';
       const trimmedText = text.trim();
       // Only convert first letter to lowercase, keep rest of the text as is
       const formattedText = trimmedText.charAt(0).toLowerCase() + trimmedText.slice(1);
@@ -363,12 +367,16 @@ function Host() {
     if (currentPhase !== 'guessing') return null;
 
     const formatQuestion = (text) => {
+      // Same guard as the voting-phase formatQuestion above -- text arriving undefined/null
+      // used to throw here and take down the whole page (see ErrorBoundary).
+      if (typeof text !== 'string' || !text.trim()) return '?';
       const trimmedText = text.trim();
       const formattedText = trimmedText.charAt(0).toLowerCase() + trimmedText.slice(1);
       return formattedText.endsWith('?') ? formattedText : `${formattedText}?`;
     };
 
     const addQuotations = (text) => {
+      if (typeof text !== 'string') return '""';
       // Check if text already has quotation marks (straight quotes or curly quotes)
       const straightQuotes = text.startsWith('"') && text.endsWith('"');
       const curlyQuotes = text.startsWith('\u201C') && text.endsWith('\u201D');
@@ -383,8 +391,10 @@ function Host() {
           <h2 className="player-list-title text-center">Round {currentRound}</h2>
           <div className="guessing-phase-container">
             {targetPlayer && selectedQuestion && (
-              <div className="guessing-phase-question-text">
-                {sanitizeForDisplay(addQuotations(`${typeof targetPlayer === 'string' ? targetPlayer : targetPlayer.name}, ${formatQuestion(selectedQuestion)}`))}
+              <div className="guessing-phase-question-wrap">
+                <div className="guessing-phase-question-text">
+                  {sanitizeForDisplay(addQuotations(`${typeof targetPlayer === 'string' ? targetPlayer : targetPlayer.name}, ${formatQuestion(selectedQuestion)}`))}
+                </div>
               </div>
             )}
             {guessStatus && (

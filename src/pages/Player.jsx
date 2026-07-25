@@ -42,6 +42,7 @@ function Player() {
   const timeoutRef = useRef(null);
   const [submissionEnd, setSubmissionEnd] = useState(null);
   const [votingEnd, setVotingEnd] = useState(null);
+  const [guessingEnd, setGuessingEnd] = useState(null);
   const [gameEndData, setGameEndData] = useState(null);
   const [defaultQuestionUsed, setDefaultQuestionUsed] = useState(false);
 
@@ -131,12 +132,20 @@ function Player() {
       // If this client is the answerer
       if (thisIsAnswerer) {
         // Show "Reading the question..." for 7 seconds, then reveal prompt.
-        // IMPORTANT: Do NOT auto-skip here. Progression to the next round must only
-        // happen when the answerer explicitly chooses to skip or submits a guess.
+        // The server now also runs its own 45s AFK-skip timer for this phase (so the room
+        // never hangs if the answerer stepped away); this client-side timeout is unrelated
+        // and just controls when the guess UI appears, it does not auto-skip anything itself.
         timeoutRef.current = setTimeout(() => {
           setShowGuessPrompt(true);
         }, 8000);
       }
+    });
+
+    // Server-driven AFK safety net for the guessing/snoop phase: if the answerer doesn't
+    // act within 45s, the server auto-skips for them. This just lets everyone see the
+    // countdown so it's not a surprise when the round suddenly advances.
+    socket.on('guessing_countdown_started', ({ endTime }) => {
+      setGuessingEnd(endTime);
     });
 
     socket.on('vote_received', ({ votesCount }) => {
@@ -178,6 +187,7 @@ function Player() {
       setDefaultQuestionUsed(false);  // Allow default question to be used again
       setSubmissionEnd(null);  // CRITICAL: Clear leftover submission timer from previous round
       setVotingEnd(null);  // Also clear voting timer
+      setGuessingEnd(null);  // Also clear guessing timer
 
       // Log state after clearing
       console.log('Player State After Clear:', {
@@ -213,6 +223,14 @@ function Player() {
       }
       setJoined(true);
       
+      // Restore whichever countdown is currently running so a reconnecting/AFK-returning
+      // player sees the real remaining time instead of no timer at all (previously the
+      // reconnect payload didn't include these, so the countdown UI silently never appeared
+      // after a reconnect, and the player had no warning before being auto-skipped).
+      setSubmissionEnd(gameState.submissionEnd || null);
+      setVotingEnd(gameState.votingEnd || null);
+      setGuessingEnd(gameState.guessingEnd || null);
+
       // Set game state based on current phase
       if (gameState.currentPhase === 'voting') {
         setGameState('voting');
@@ -341,6 +359,7 @@ function Player() {
       socket.off('game_started');
       socket.off('voting_phase');
       socket.off('guessing_phase');
+      socket.off('guessing_countdown_started');
       socket.off('vote_received');
       socket.off('vote_error');
       socket.off('new_round');
@@ -426,7 +445,9 @@ function Player() {
     socket.emit('submit_question', {
       roomCode,
       question: question.trim(),
-      targetPlayer: selectedTarget,
+      // selectedTarget is now the target player's NAME (see renderQuestionSubmission),
+      // not their socket id, so it stays valid even if they reconnected in the meantime.
+      targetPlayerName: selectedTarget,
       authorId: socket.id,
       isDefault: !!isDefaultQuestion
     });
@@ -621,7 +642,14 @@ function Player() {
                 >
                   <option value="">Select a player...</option>
                   {availablePlayers.map(player => (
-                    <option key={player.id} value={player.id}>{sanitizeForDisplay(player.name)}</option>
+                    // IMPORTANT: keyed/valued by player NAME, not socket id.
+                    // Socket ids change whenever a player reconnects (AFK, refresh, flaky wifi),
+                    // so if we stored the id here it could go stale between the moment this
+                    // dropdown is selected and the moment the form is submitted -- that stale-id
+                    // lookup on the server is what caused "blank"/undefined target questions.
+                    // Names are guaranteed unique among currently-active players (enforced on join),
+                    // so they're a stable identifier across reconnects.
+                    <option key={player.id} value={player.name}>{sanitizeForDisplay(player.name)}</option>
                   ))}
                 </select>
               </div>
@@ -674,6 +702,32 @@ function Player() {
       <div style={{ color: '#FFFFFF', fontFamily: 'MADE Gentle, sans-serif', fontSize: '18px' }}>
         Submission auto-fill in: <strong>{remaining}s</strong>
       </div>
+    );
+  };
+
+  // Mirrors SubmissionCountdown/VotingCountdown -- shows the answerer how long they have
+  // before the server auto-skips them for being AFK during the guessing/snoop phase.
+  const GuessingCountdown = ({ endTime }) => {
+    const [, force] = useState(0);
+    useEffect(() => {
+      const iv = setInterval(() => force(n => n + 1), 500);
+      return () => clearInterval(iv);
+    }, []);
+    const remaining = Math.max(0, Math.ceil((endTime - Date.now()) / 1000));
+    return (
+      <p
+        style={{
+          fontFamily: 'MADE Gentle, sans-serif',
+          fontSize: '18px',
+          textAlign: 'center',
+          color: '#F2D089',
+          marginTop: '4px',
+          marginBottom: 0,
+          padding: 0
+        }}
+      >
+        Auto-skip in: <strong>{remaining}s</strong>
+      </p>
     );
   };
 
@@ -785,6 +839,9 @@ function Player() {
     if (gameState !== 'voting') return null;
 
     const formatQuestion = (text) => {
+      // Guard against undefined/null text so a malformed question object can't crash
+      // this render (see the matching fix + comment in Host.jsx's formatQuestion).
+      if (typeof text !== 'string' || !text.trim()) return '?';
       const trimmedText = text.trim();
       return trimmedText.endsWith('?') ? trimmedText : `${trimmedText}?`;
     };
@@ -1080,6 +1137,9 @@ function Player() {
               >
                 {showPlayerSelection ? 'Guess your curious cat!' : 'Answer the question on the screen'}
               </p>
+            )}
+            {isAnswering && showGuessPrompt && guessingEnd && (
+              <GuessingCountdown endTime={guessingEnd} />
             )}
           </div>
 

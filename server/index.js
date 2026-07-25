@@ -15,7 +15,15 @@ const io = new Server(httpServer, {
   // Enable connection state recovery
   connectionStateRecovery: {
     maxDisconnectionDuration: 1000 * 60 * 10, // 10 minutes
-  }
+  },
+  // Socket.IO's defaults (25s ping interval + 20s ping timeout) mean a closed tab / lost
+  // wifi connection can take up to ~45s to be detected as a real disconnect server-side.
+  // Until then, the player's old entry in room.players still looks "active" -- which is
+  // why quickly refreshing your own tab and rejoining could get "Name already taken"
+  // against yourself. Tightened here so a dead connection is detected in ~15-18s instead,
+  // which is still generous enough not to false-positive on normal phone wifi hiccups.
+  pingInterval: 8000,
+  pingTimeout: 8000
 });
 
 io.engine.on("connection_error", (err) => {
@@ -44,6 +52,24 @@ try {
   if (Array.isArray(dq) && dq.length) defaultQuestions = dq;
 } catch (err) {
   console.log('[Server] Could not load defaultQuestions.json, using fallback', err.message);
+}
+
+// Clears every timer that could be pending on a room before it's removed from `rooms`.
+// Without this, a timer's setTimeout callback (submission auto-fill, voting finalize,
+// guessing auto-skip, or auto-close) still fires on schedule even after `rooms.delete()` --
+// the callback's closure holds the same room object by reference, so the object isn't
+// actually freed, and it can still emit stale events into the (now orphaned) Socket.IO
+// room to any client sockets that are still joined to it. This was a real bug: a host
+// disconnecting mid-round would delete the room but leave e.g. the submission timer
+// running, which would later fire, auto-fill defaults, and emit "voting_phase" to players
+// for a room the server no longer tracks -- any action they then took would silently fail
+// because rooms.get(roomCode) is undefined.
+function clearAllRoomTimers(room) {
+  if (!room) return;
+  if (room.submissionTimer) { clearTimeout(room.submissionTimer); room.submissionTimer = null; room.submissionTimerEnd = null; }
+  if (room.votingTimer) { clearTimeout(room.votingTimer); room.votingTimer = null; room.votingTimerEnd = null; }
+  if (room.guessingTimer) { clearTimeout(room.guessingTimer); room.guessingTimer = null; room.guessingTimerEnd = null; }
+  if (room.autoCloseTimer) { clearTimeout(room.autoCloseTimer); room.autoCloseTimer = null; }
 }
 
 io.on("connection", (socket) => {
@@ -108,8 +134,11 @@ io.on("connection", (socket) => {
     existingPlayer.id = socket.id;
     room.scores[socket.id] = room.scores[oldSocketId] || 0;
     
-    // Clean up old socket ID from scores if it exists
-    if (oldSocketId !== socket.id && room.scores[oldSocketId]) {
+    // Clean up old socket ID from scores if it exists. Use `!== undefined`, not a truthy
+    // check -- a player reconnecting with a score of exactly 0 has a falsy score, so the
+    // old truthy check silently left a `{ oldSocketId: 0 }` entry behind on every such
+    // reconnect, which is why the scores map accumulated orphaned zero-score entries.
+    if (oldSocketId !== socket.id && room.scores[oldSocketId] !== undefined) {
       delete room.scores[oldSocketId];
     }
     
@@ -122,7 +151,7 @@ io.on("connection", (socket) => {
     // Update questions with new socket ID FIRST - check by authorName (case-insensitive) to handle reconnections
     // This must happen before checking hasSubmitted to ensure we catch duplicates
     room.questions.forEach(q => {
-      if (q.authorId === oldSocketId || 
+      if (q.authorId === oldSocketId ||
           (q.authorName && q.authorName.toLowerCase() === playerName.toLowerCase())) {
         q.authorId = socket.id;
         // Ensure authorName is set correctly
@@ -131,6 +160,17 @@ io.on("connection", (socket) => {
         }
       }
     });
+    // Keep the persistent (never-cleared-per-round) question registry in sync too, so the
+    // end-of-game "most shown question" bonus lookup still resolves to the right author
+    // even if that author reconnected after the question was submitted.
+    if (room.allQuestionsById) {
+      Object.values(room.allQuestionsById).forEach(q => {
+        if (q.authorId === oldSocketId ||
+            (q.authorName && q.authorName.toLowerCase() === playerName.toLowerCase())) {
+          q.authorId = socket.id;
+        }
+      });
+    }
     
     // Update votes map with new socket ID (votes are stored by socket ID)
     // IMPORTANT: Do this BEFORE checking hasVoted
@@ -200,14 +240,20 @@ io.on("connection", (socket) => {
     // Always send questions, even if player has already voted (needed for display)
     let votingQuestions = null;
     if (room.currentPhase === 'voting' && room.displayedQuestions && room.displayedQuestions.length > 0) {
-      // Provide filtered questions for the reconnecting player (no author info)
+      // Number questions first (based on display order), THEN filter out the reconnecting
+      // player's own question -- this mirrors the live 'voting_phase' emit exactly, so a
+      // reconnecting player sees the same "Question N" labels everyone else already has,
+      // instead of the numbering resetting to 1 (a source of confusion when someone AFK's
+      // out and back into the middle of a vote).
       votingQuestions = room.displayedQuestions
-        .filter(q => q.authorId !== socket.id)
-        .map(q => ({
+        .map((q, idx) => ({
           id: q.id,
           text: q.text,
-          targetPlayer: q.targetPlayer
-        }));
+          targetPlayer: q.targetPlayer,
+          authorId: q.authorId,
+          questionNumber: idx + 1
+        }))
+        .filter(q => q.authorId !== socket.id);
       console.log(`[Server] Sending voting questions to reconnected player:`, votingQuestions.length, 'questions (filtered from', room.displayedQuestions.length, 'total)');
     } else if (room.currentPhase === 'voting') {
       console.log(`[Server] WARNING: Voting phase but no displayedQuestions found!`);
@@ -232,7 +278,13 @@ io.on("connection", (socket) => {
       targetPlayer: room.targetPlayer,
       hasSubmitted: hasSubmitted,
       hasVoted: hasVoted,
-      votingQuestions: votingQuestions
+      votingQuestions: votingQuestions,
+      // Let a reconnecting player restart their countdown UI instead of showing no timer at all --
+      // without this, a player who reconnects mid-countdown has no idea a deadline is approaching
+      // and can get auto-skipped without warning.
+      submissionEnd: room.currentPhase === 'question' ? (room.submissionTimerEnd || null) : null,
+      votingEnd: room.currentPhase === 'voting' ? (room.votingTimerEnd || null) : null,
+      guessingEnd: room.currentPhase === 'guessing' ? (room.guessingTimerEnd || null) : null
     };
     
     console.log(`[Server] Sending reconnect_success to ${playerName}:`, {
@@ -279,6 +331,12 @@ io.on("connection", (socket) => {
       questionLengths: {}, // { authorId: { totalLength, count } }
       snoopCounts: {}, // { playerId: count }
       displayedQuestionOccurrences: {}, // { questionId: count }
+      // Unlike room.questions/room.displayedQuestions (both cleared every round),
+      // this persists for the whole game so end-of-game bonuses (e.g. "most shown question")
+      // can still look up a question's author even if it was displayed in an earlier round.
+      allQuestionsById: {}, // { questionId: { id, text, authorId, authorName, round } }
+      guessingTimer: null,
+      guessingTimerEnd: null,
       autoCloseTimer: null
     };
     
@@ -462,13 +520,18 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("submit_question", ({ roomCode, question, targetPlayer, authorId, isDefault }) => {
+  socket.on("submit_question", ({ roomCode, question, targetPlayer, targetPlayerName: targetPlayerNameInput, authorId, isDefault }) => {
     // Add length validation
-    if (question.length > MAX_QUESTION_LENGTH) {
+    if (typeof question !== 'string' || question.length > MAX_QUESTION_LENGTH) {
       socket.emit("question_error", "Question must be 80 characters or less");
       return;
     }
-    
+    // Reject empty/whitespace-only questions so a broken client can't persist a blank one
+    if (!question.trim()) {
+      socket.emit("question_error", "Question cannot be empty");
+      return;
+    }
+
     const room = rooms.get(roomCode);
     console.log(`[Server] ===== SUBMIT_QUESTION EVENT =====`);
     console.log(`[Server] Room exists: ${!!room}, Phase: ${room?.currentPhase}`);
@@ -503,8 +566,20 @@ io.on("connection", (socket) => {
         return;
       }
       
-      const targetPlayerName = room.players.find(p => p.id === targetPlayer)?.name;
-      
+      // Resolve target player by NAME first (stable across reconnects), falling back to the
+      // legacy socket-id lookup only for older clients. Resolving by a cached socket id is what
+      // caused questions to be stored/broadcast with targetPlayer: undefined whenever the target
+      // had reconnected (and gotten a new id) between rendering the dropdown and this submission.
+      const targetPlayerName = targetPlayerNameInput
+        ? room.players.find(p => p.name.toLowerCase() === targetPlayerNameInput.toLowerCase())?.name
+        : room.players.find(p => p.id === targetPlayer)?.name;
+
+      if (!targetPlayerName) {
+        console.log(`[Server] submit_question: could not resolve target player`, { targetPlayer, targetPlayerNameInput, roomPlayers: room.players.map(p => p.name) });
+        socket.emit("question_error", "Selected player is no longer in the room. Please pick another player.");
+        return;
+      }
+
       // CRITICAL: Check if this player has already submitted a question for this round
       // Check by player name (case-insensitive) to handle reconnections
       // Update any questions with matching authorName to use current socket ID
@@ -564,8 +639,11 @@ io.on("connection", (socket) => {
       
       // Debug log 2: Question object creation
       console.log('2. Created question object:', newQuestion);
-      
+
       room.questions.push(newQuestion);
+      // Also record it in the persistent per-game registry (never cleared per-round) so
+      // end-of-game bonus lookups can still find a question's author in a later round.
+      room.allQuestionsById[newQuestion.id] = newQuestion;
 
       // Work only with questions for the current round to avoid counting stale ones
       const currentRoundQuestionsBefore = room.questions.filter(q => q.round === room.currentRound);
@@ -618,6 +696,7 @@ io.on("connection", (socket) => {
               round: room.currentRound
             };
             room.questions.push(dqObj);
+            room.allQuestionsById[dqObj.id] = dqObj;
             // track length
             room.questionLengths[p.id] = room.questionLengths[p.id] || { totalLength: 0, count: 0 };
             room.questionLengths[p.id].totalLength += (dq || '').trim().length;
@@ -861,6 +940,93 @@ io.on("connection", (socket) => {
       targetPlayer: targetPlayerObj,
       authorId: room.selectedQuestion.authorId
     });
+
+    // AFK safety net: submission and voting phases already auto-advance after 60s, but
+    // the guessing/snoop phase previously had NO timeout at all -- if the target player
+    // (the one who has to answer/guess) stepped away, the round hung forever for everyone
+    // else in the room. Auto-skip after 45s of no action, same as if they'd pressed "Pass".
+    if (room.guessingTimer) {
+      clearTimeout(room.guessingTimer);
+    }
+    const guessingEnd = Date.now() + 45000;
+    room.guessingTimerEnd = guessingEnd;
+    io.to(roomCode).emit('guessing_countdown_started', { endTime: guessingEnd });
+    room.guessingTimer = setTimeout(() => {
+      const currentRoom = rooms.get(roomCode);
+      if (!currentRoom || currentRoom.currentPhase !== 'guessing') return;
+      console.log(`[Server] ⏱️ Guessing phase timed out (AFK target player) in room ${roomCode}, auto-skipping`);
+      currentRoom.guessingTimer = null;
+      currentRoom.guessingTimerEnd = null;
+      io.to(roomCode).emit('player_choice', { choice: 'skip' });
+      advanceRoundOrEndGame(roomCode);
+    }, 45000);
+  }
+
+  // Shared by make_guess, skip_guess, and the AFK guessing-phase timeout above so that
+  // "how a round ends" and "how the game ends" (bonuses + auto-close timer) only live in
+  // one place. Previously bonuses/auto-close were only wired up on the skip_guess path,
+  // so a game that ended via a normal guess never got bonuses applied and its room never
+  // auto-closed (a real memory leak on a long-running server).
+  function advanceRoundOrEndGame(roomCode, roundResultPayload) {
+    const room = rooms.get(roomCode);
+    if (!room) return;
+
+    if (room.guessingTimer) {
+      clearTimeout(room.guessingTimer);
+      room.guessingTimer = null;
+      room.guessingTimerEnd = null;
+    }
+
+    if (room.currentRound >= room.numberOfRounds) {
+      room.gameState = "finished";
+
+      // Compute and apply end-of-game bonuses
+      const bonusResults = computeEndGameBonuses(room);
+      bonusResults.forEach(b => {
+        room.scores[b.playerId] = (room.scores[b.playerId] || 0) + b.amount;
+      });
+      room.players = room.players.map(player => ({ ...player, score: room.scores[player.id] || 0 }));
+
+      const winner = room.players.reduce((prev, current) => (prev.score > current.score) ? prev : current);
+      console.log(`[Server] 🏆 GAME OVER! Final scores:`);
+      room.players.sort((a, b) => b.score - a.score).forEach((p, idx) => {
+        console.log(`[Server]    #${idx + 1}: "${p.name}" - ${p.score} points`);
+      });
+      console.log(`[Server] 🥇 Winner: "${winner.name}" with ${winner.score} points`);
+
+      io.to(roomCode).emit("game_ended", {
+        players: room.players,
+        finalScores: room.scores,
+        bonuses: bonusResults
+      });
+
+      // Auto-close room after 5 minutes. Clear any pre-existing timer first in case this
+      // function somehow runs twice for the same room.
+      if (room.autoCloseTimer) clearTimeout(room.autoCloseTimer);
+      room.autoCloseTimer = setTimeout(() => {
+        io.to(roomCode).emit('room_closed', 'Room closed due to inactivity');
+        rooms.delete(roomCode);
+      }, 5 * 60 * 1000);
+    } else {
+      if (roundResultPayload) {
+        io.to(roomCode).emit("round_results", roundResultPayload);
+      }
+
+      room.currentRound++;
+      room.currentPhase = "question";
+
+      // Clear round data
+      room.questions = [];
+      room.votes = {};
+      room.selectedQuestion = null;
+      room.displayedQuestions = [];
+      room.targetPlayer = room.players[Math.floor(Math.random() * room.players.length)];
+
+      io.to(roomCode).emit("new_round", {
+        round: room.currentRound,
+        targetPlayer: room.targetPlayer
+      });
+    }
   }
 
   socket.on("make_guess", ({ roomCode, guessedPlayerId }) => {
@@ -924,48 +1090,18 @@ io.on("connection", (socket) => {
         }));
 
         // Log round end scores
-        console.log(`[Server] 📈 Round ${updatedRoom.currentRound} scores:`, 
+        console.log(`[Server] 📈 Round ${updatedRoom.currentRound} scores:`,
           updatedRoom.players.map(p => ({ name: p.name, score: p.score }))
         );
 
-        // Check if game should end
-        if (updatedRoom.currentRound >= updatedRoom.numberOfRounds) {
-            updatedRoom.gameState = "finished";
-            const winner = updatedRoom.players.reduce((prev, current) => (prev.score > current.score) ? prev : current);
-            console.log(`[Server] 🏆 GAME OVER! Final scores:`);
-            updatedRoom.players.sort((a, b) => b.score - a.score).forEach((p, idx) => {
-              console.log(`[Server]    #${idx + 1}: "${p.name}" - ${p.score} points`);
-            });
-            console.log(`[Server] 🥇 Winner: "${winner.name}" with ${winner.score} points`);
-            io.to(roomCode).emit("game_ended", {
-                players: updatedRoom.players,
-                finalScores: updatedRoom.scores
-            });
-        } else {
-            // Start next round
-            updatedRoom.currentRound++;
-            updatedRoom.currentPhase = "question";
-            
-            // Emit round results before clearing data
-            io.to(roomCode).emit("round_results", {
-                correct,
-                authorId: questionData.authorId,
-                players: updatedRoom.players
-            });
-
-            // Clear round data
-            updatedRoom.questions = [];
-            updatedRoom.votes = {};
-            updatedRoom.selectedQuestion = null;
-            updatedRoom.displayedQuestions = [];
-            updatedRoom.targetPlayer = updatedRoom.players[Math.floor(Math.random() * updatedRoom.players.length)];
-
-            // Start new round
-            io.to(roomCode).emit("new_round", {
-                round: updatedRoom.currentRound,
-                targetPlayer: updatedRoom.targetPlayer
-            });
-        }
+        // Advance to the next round, or end the game (bonuses + auto-close timer) --
+        // shared with skip_guess and the AFK guessing-timeout so both "the game ended via
+        // a real guess" and "the game ended via a skip" get bonuses/auto-close consistently.
+        advanceRoundOrEndGame(roomCode, {
+            correct,
+            authorId: questionData.authorId,
+            players: updatedRoom.players
+        });
     }, 7000);
   });
 
@@ -979,54 +1115,8 @@ io.on("connection", (socket) => {
       
       // Wait a bit before starting next round
       setTimeout(() => {
-        const updatedRoom = rooms.get(roomCode);
-        if (!updatedRoom) return;
-
-        if (updatedRoom.currentRound >= updatedRoom.numberOfRounds) {
-          updatedRoom.gameState = "finished";
-          // Compute end-of-game bonuses
-          const bonusResults = computeEndGameBonuses(updatedRoom);
-          // Apply bonuses
-          bonusResults.forEach(b => {
-            updatedRoom.scores[b.playerId] = (updatedRoom.scores[b.playerId] || 0) + b.amount;
-          });
-          // Update player score objects
-          updatedRoom.players = updatedRoom.players.map(player => ({ ...player, score: updatedRoom.scores[player.id] || 0 }));
-          const winner = updatedRoom.players.reduce((prev, current) => (prev.score > current.score) ? prev : current);
-          console.log(`[Server] 🏆 GAME OVER (via skip)! Final scores:`);
-          updatedRoom.players.sort((a, b) => b.score - a.score).forEach((p, idx) => {
-            console.log(`[Server]    #${idx + 1}: "${p.name}" - ${p.score} points`);
-          });
-          console.log(`[Server] 🥇 Winner: "${winner.name}" with ${winner.score} points`);
-          io.to(roomCode).emit("game_ended", {
-            players: updatedRoom.players,
-            finalScores: updatedRoom.scores,
-            bonuses: bonusResults
-          });
-
-          // Auto-close room after 5 minutes
-          updatedRoom.autoCloseTimer = setTimeout(() => {
-            io.to(roomCode).emit('room_closed', 'Room closed due to inactivity');
-            rooms.delete(roomCode);
-          }, 5 * 60 * 1000);
-        } else {
-          // Start next round without modifying scores
-          updatedRoom.currentRound++;
-          updatedRoom.currentPhase = "question";
-          
-          // Clear round data
-          updatedRoom.questions = [];
-          updatedRoom.votes = {};
-          updatedRoom.selectedQuestion = null;
-          updatedRoom.displayedQuestions = [];
-          updatedRoom.targetPlayer = updatedRoom.players[Math.floor(Math.random() * updatedRoom.players.length)];
-
-          // Start new round
-          io.to(roomCode).emit("new_round", {
-            round: updatedRoom.currentRound,
-            targetPlayer: updatedRoom.targetPlayer
-          });
-        }
+        // No round_results payload on skip -- matches prior behavior (skip never sent one).
+        advanceRoundOrEndGame(roomCode);
       }, 7000);
     }
   });
@@ -1058,7 +1148,11 @@ io.on("connection", (socket) => {
       const winners = occEntries.filter(o => o.count === maxOcc);
       if (winners.length === 1) {
         const qid = winners[0].qid;
-        const q = room.questions.find(x => x.id === qid) || {};
+        // Look up in the persistent per-game registry, NOT room.questions -- that array is
+        // reset to [] at the start of every round, so after round 2+ it would only ever
+        // contain the final round's questions and this bonus would silently stop resolving
+        // for any question shown most that was actually asked in an earlier round.
+        const q = (room.allQuestionsById && room.allQuestionsById[qid]) || {};
         if (q.authorId) results.push({ type: 'most_shown_question', playerId: q.authorId, amount: 4, questionId: qid });
       }
     }
@@ -1081,6 +1175,7 @@ io.on("connection", (socket) => {
       if (room) {
         if (room.host === socket.id) {
           io.to(roomCode).emit("game_ended", "Host disconnected");
+          clearAllRoomTimers(room);
           rooms.delete(roomCode);
           originalPlayers.delete(roomCode); // Clean up original players data
           console.log(`Room ${roomCode} deleted - host disconnected`);
@@ -1097,6 +1192,9 @@ io.on("connection", (socket) => {
         }
       }
     }
+    // This socket id is now dead -- stop tracking it so playerData doesn't grow forever
+    // and so a later rapid-reconnect can't accidentally read a stale entry for this id.
+    playerData.delete(socket.id);
   });
 
   // Add a debug endpoint to check room state

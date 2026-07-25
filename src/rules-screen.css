@@ -19,7 +19,10 @@
 
 .rules-box {
   width: 40vw;          /* 40% of viewport width */
-  height: 65vh;         /* slightly taller for better readability */
+  /* dvh (not vh): on Safari, vh is measured against the viewport as if the address bar is
+     always hidden, so a bare `vh` box visibly resizes/jumps as the address bar shows or
+     hides while scrolling. dvh accounts for the currently-visible viewport instead. */
+  height: 65dvh;         /* slightly taller for better readability */
   max-width: 600px;     /* Prevent it from getting too wide on large screens */
   min-width: 300px;     /* Prevent it from getting too narrow on small screens */
   border-radius: 2rem;
@@ -36,7 +39,7 @@
 @media (max-width: 767px) {
   .rules-box {
     width: 90vw;        /* Nearly full width on mobile */
-    height: 65vh;       /* Slightly taller on mobile for better readability */
+    height: 65dvh;       /* Slightly taller on mobile for better readability */
     padding: 0 2rem 1.5rem 2rem;  /* Slightly less padding on mobile, but keep bottom padding */
   }
 }
